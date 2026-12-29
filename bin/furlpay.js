@@ -6,6 +6,7 @@ const https = require("https");
 const { URL } = require("url");
 const { c, loadConfig, saveConfig, sign, parseFlags, positionals } = require("../lib/util");
 const { SAMPLES, buildEvent } = require("../lib/events");
+const eventLog = require("../lib/eventLog");
 const commands = require("../lib/commands");
 const VERSION = require("../package.json").version;
 
@@ -308,8 +309,37 @@ async function main() {
 
     // ---- webhook sandbox tooling (original commands, unchanged) ------------
     case "events": {
+      if (args[0] === "list") {
+        const entries = eventLog.list(Number(flags.limit) || 20);
+        if (!entries.length) return console.log(c.dim("No recorded deliveries yet. Run `furlpay listen` first."));
+        entries.forEach((e) => {
+          const ok = e.status >= 200 && e.status < 300;
+          console.log(`${ok ? c.green("✓") : c.red("✗")} ${c.bold(e.id)}  ${e.type}  ${c.dim("[" + (e.error || e.status) + "]")}  ${c.dim(e.target || "")}`);
+        });
+        break;
+      }
+      if (args[0] === "replay") {
+        const selector = flags.last ? "--last" : flags.failed ? "--failed" : args[1];
+        if (!selector) return console.error(c.red("Usage: furlpay events replay <id|--last|--failed>"));
+        const entry = eventLog.find(selector);
+        if (!entry) return console.error(c.red("No recorded event matches " + selector));
+        // Re-sign fresh: the original header is outside the 5-minute
+        // replay tolerance by the time anyone replays it.
+        const header = sign(entry.body, secret, Math.floor(Date.now() / 1000));
+        try {
+          const res = await post(entry.target, entry.body, { "furlpay-signature": header });
+          const ok = res.status >= 200 && res.status < 300;
+          eventLog.record({ ...entry, replayedAt: new Date().toISOString(), status: res.status, error: undefined });
+          console.log(`${ok ? c.green("✓") : c.red("✗")} replayed ${c.bold(entry.id)} ${entry.type} → ${entry.target}  ${c.dim(res.status)}`);
+        } catch (e) {
+          eventLog.record({ ...entry, replayedAt: new Date().toISOString(), status: undefined, error: e.message });
+          console.error(c.red("✗ " + e.message));
+        }
+        break;
+      }
       console.log(c.bold("Triggerable events:"));
       Object.keys(SAMPLES).forEach((e) => console.log("  " + c.cyan(e)));
+      console.log(c.dim("\nRecorded deliveries: furlpay events list · replay: furlpay events replay <id|--last|--failed>"));
       break;
     }
 
@@ -330,10 +360,12 @@ async function main() {
       const header = sign(body, secret, event.created);
       try {
         const res = await post(target, body, { "furlpay-signature": header });
+        eventLog.record({ id: event.id, type, target, body, status: res.status, at: new Date().toISOString() });
         const ok = res.status >= 200 && res.status < 300;
         console.log(`${ok ? c.green("✓") : c.red("✗")} ${c.bold(type)} → ${target}  ${c.dim(res.status)}`);
         if (res.body) console.log(c.dim("  " + res.body.slice(0, 200)));
       } catch (e) {
+        eventLog.record({ id: event.id, type, target, body, error: e.message, at: new Date().toISOString() });
         console.error(c.red("✗ " + e.message));
       }
       break;
@@ -354,9 +386,12 @@ async function main() {
         const body = JSON.stringify(event);
         const header = sign(body, secret, event.created);
         try {
-          const res = await post(normalize(forwardTo) + route, body, { "furlpay-signature": header });
+          const target = normalize(forwardTo) + route;
+          const res = await post(target, body, { "furlpay-signature": header });
+          eventLog.record({ id: event.id, type, target, body, status: res.status, at: new Date().toISOString() });
           console.log(`${new Date().toLocaleTimeString()}  ${c.cyan("-->")} ${type}  ${c.dim("[" + res.status + "]")}`);
         } catch (e) {
+          eventLog.record({ id: event.id, type, target: normalize(forwardTo) + route, body, error: e.message, at: new Date().toISOString() });
           console.log(`${new Date().toLocaleTimeString()}  ${c.red("xxx")} ${type}  ${c.dim(e.message)}`);
         }
       };
